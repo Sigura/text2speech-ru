@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import shlex
+import sys
 import time
 from dataclasses import asdict
 from enum import IntEnum
@@ -69,6 +71,12 @@ def _root() -> None:
     enforce_offline(default_store())
 
 
+def _shown(cmd: list[str]) -> str:
+    if cmd[:3] == [sys.executable, "-m", "text2audio"]:
+        cmd = ["text2audio", *cmd[3:]]
+    return shlex.join(cmd)
+
+
 def _tier(value: str | None) -> Any:
     if value not in (None, "fast", "expressive"):
         raise typer.BadParameter("tier must be 'fast' or 'expressive'")
@@ -121,10 +129,58 @@ def doctor(
         typer.echo(json.dumps(_sets([asdict(c) for c in report.checks]), indent=2))
     else:
         marks = {"ok": "OK  ", "warn": "WARN", "fail": "FAIL"}
-        for c in report.checks:
+        for i, c in enumerate(report.checks):
             typer.echo(f"[{marks[c.status]}] {c.name}: {c.detail}")
+            following = report.checks[i + 1] if i + 1 < len(report.checks) else None
+            if c.status != "ok" and c.fix and (following is None or following.fix != c.fix):
+                typer.echo(f"       fix: {_shown(c.fix)}")
+            elif c.status != "ok" and c.hint:
+                typer.echo(f"       how: {c.hint}")
         typer.echo("offline-ready" if report.ok else "NOT ready — fix the FAIL lines above")
+        if any(c.fix and c.status != "ok" for c in report.checks):
+            typer.echo("`text2audio fix` runs the commands that resolve the fixable ones")
     raise typer.Exit(ExitCode.OK if report.ok else ExitCode.MISSING_ASSET)
+
+
+@app.command()
+def fix(
+    lock: LockOpt = None,
+    lang: LangOpt = None,
+    tier: TierOpt = None,
+    yes: Annotated[
+        bool, typer.Option("--yes", "-y", help="Do not ask before each command.")
+    ] = False,
+) -> None:
+    """Run the commands that resolve what `doctor` reports: missing system tools (apt),
+    language packs, worker environments, model files (uses the network)."""
+    import subprocess
+
+    from text2audio import api
+
+    report = api.doctor(lock=lock, lang=lang, tier=_tier(tier))
+    todo: list[list[str]] = []
+    for c in report.checks:
+        if c.status != "ok" and c.fix and c.fix not in todo:
+            todo.append(c.fix)
+        elif c.status == "fail" and not c.fix:
+            typer.echo(f"[manual] {c.name}: {c.detail}" + (f" — {c.hint}" if c.hint else ""))
+    failed = 0
+    for cmd in todo:
+        shown = _shown(cmd)
+        if not yes and not typer.confirm(f"run: {shown}", default=True):
+            continue
+        typer.echo(f"== {shown}")
+        if subprocess.run(cmd, check=False).returncode != 0:
+            failed += 1
+            typer.echo(f"failed: {shown}", err=True)
+    if not todo:
+        typer.echo("nothing to fix automatically")
+    # A fresh process: packages installed above are invisible to this one's entry points.
+    again = [sys.executable, "-m", "text2audio", "doctor"]
+    again += [*(["--lock", str(lock)] if lock else []), *(["--lang", lang] if lang else [])]
+    again += ["--tier", tier] if tier else []
+    code = subprocess.run(again, check=False).returncode
+    raise typer.Exit(code or (ExitCode.MISSING_ASSET if failed else ExitCode.OK))
 
 
 @app.command()

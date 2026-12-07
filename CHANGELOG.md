@@ -17,11 +17,20 @@ All notable changes to this project are documented here. The format follows
   no network (ADR-0013, SPEC 5.2).
 - DeepSeek V4 models (`deepseek-chat` was retired): `deepseek-v4-pro` translates,
   `deepseek-flash` marks stress, both without thinking (SPEC 5.3).
+- `text2audio fix`: runs the commands that resolve what `doctor` reports (missing
+  `espeak-ng`/`ffmpeg` via apt, a missing language pack, worker environments, model
+  files), then `doctor` again; `doctor` now checks the language packs (SPEC 5.4).
 
 ### Changed
 
 - NLLB-200 3.3B runs on a GPU only: on CPU a book takes hours, and ru→en has Opus-MT
   for that (SPEC 5.3).
+
+### Fixed
+
+- Generated covers: the SD WebUI could not load the `openai/clip-vit-large-patch14`
+  tokenizer offline; it is now pinned in `models.lock` and served from the model store
+  (SPEC 5.4).
 
 ## [1.0.0] - 2026-11-07
 

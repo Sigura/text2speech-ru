@@ -127,3 +127,106 @@ def test_synthesize_rejects_a_folder_that_is_not_a_book(tmp_path: Path) -> None:
     result = runner.invoke(app, ["synthesize", str(tmp_path)])
     assert result.exit_code == ExitCode.INPUT
     assert "not a book folder" in result.output
+
+
+def test_doctor_names_runnable_fixes(
+    tmp_path: Path,
+    store: ModelStore,
+    make_asset: Callable[..., ModelAsset],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from text2audio.core import doctor
+
+    monkeypatch.setattr(doctor, "profile", lambda code: None if code == "xx" else object())
+    asset = make_asset(install=False, langs=("xx",))
+    lock = write_lock(tmp_path / "models.lock", [asset])
+    report = _doctor(store, lock, {"ffmpeg": "/usr/bin/ffmpeg", "apt-get": "/usr/bin/apt-get"})
+    checks = {c.name: c for c in report.checks}
+    assert checks["espeak-ng"].fix == ["sudo", "apt-get", "install", "-y", "espeak-ng"]
+    assert checks["asset"].fix is not None and checks["asset"].fix[-4:] == [
+        "models",
+        "pull",
+        "--lang",
+        "xx",
+    ]
+    assert checks["language xx"].status == "fail"
+    assert checks["language xx"].fix is None  # no plugins/lang-xx checkout to install from
+    bare = {c.name: c for c in _doctor(store, lock, {}).checks}
+    assert bare["espeak-ng"].fix is None and "package manager" in str(bare["espeak-ng"].hint)
+    assert "Latin-script words in Russian" in bare["espeak-ng"].detail
+    assert bare["cli"].status == "warn" and "uv run text2audio" in str(bare["cli"].hint)
+
+
+def test_doctor_warns_when_path_runs_another_installation(
+    tmp_path: Path, store: ModelStore
+) -> None:
+    import sys
+
+    lock = tmp_path / "none.lock"
+    mine = str(Path(sys.executable).with_name("text2audio"))
+    ours = {c.name: c for c in _doctor(store, lock, {**ON_PATH, "text2audio": mine}).checks}
+    assert ours["cli"].status == "ok"
+    other = {
+        c.name: c for c in _doctor(store, lock, {"text2audio": "/opt/old/bin/text2audio"}).checks
+    }
+    assert other["cli"].status == "warn" and "/opt/old/bin/text2audio" in other["cli"].detail
+
+
+def test_cli_doctor_prints_the_fix_under_each_problem(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+
+    from text2audio import api
+    from text2audio.core.doctor import DoctorReport
+
+    report = DoctorReport()
+    report.add("asset", "fail", "missing", [sys.executable, "-m", "text2audio", "models", "pull"])
+    report.add("cli", "warn", "not on PATH", hint="use uv run text2audio")
+    monkeypatch.setattr(api, "doctor", lambda **kw: report)
+    out = runner.invoke(app, ["doctor"]).output.splitlines()
+    assert out[1] == "       fix: text2audio models pull"
+    assert out[3] == "       how: use uv run text2audio"
+    assert "`text2audio fix`" in out[-1]
+
+
+def test_doctor_installs_a_missing_pack_from_the_checkout(
+    tmp_path: Path, store: ModelStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from text2audio.core import doctor
+
+    monkeypatch.setattr(doctor, "profile", lambda code: None)
+    report = doctor.DoctorReport()
+    doctor._language_packs(report, ["en"], {"uv": "/usr/bin/uv"}.get)
+    [check] = report.checks
+    assert check.status == "fail" and check.fix is not None
+    assert check.fix[:3] == ["/usr/bin/uv", "pip", "install"]
+    assert check.fix[-1].endswith("plugins/lang-en")
+
+
+def test_cli_fix_runs_the_commands_then_doctor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    from text2audio import api
+    from text2audio.core.doctor import DoctorReport
+
+    report = DoctorReport()
+    report.add("espeak-ng", "warn", "not found", ["sudo", "apt-get", "install", "-y", "espeak-ng"])
+    report.add("feature translate", "warn", "not installed")
+    report.add("gpu", "fail", "broken driver")
+    monkeypatch.setattr(api, "doctor", lambda **kw: report)
+    ran: list[list[str]] = []
+
+    def run(cmd: list[str], check: bool) -> subprocess.CompletedProcess[bytes]:
+        ran.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    result = runner.invoke(app, ["fix", "--yes"])
+    assert result.exit_code == 0, result.output
+    assert ran[0] == ["sudo", "apt-get", "install", "-y", "espeak-ng"]
+    assert ran[1][1:] == ["-m", "text2audio", "doctor"]
+    assert len(ran) == 2
+    assert "[manual] gpu: broken driver" in result.output
