@@ -14,6 +14,7 @@ from text2audio.core import resources as res
 from text2audio.core.config import Config, load_config
 from text2audio.core.contracts import Tier
 from text2audio.core.envs import plugin_env
+from text2audio.core.languages import profile
 from text2audio.core.offline import is_offline
 from text2audio.core.plugins import Discovery, discover
 from text2audio.models.lock import LockError, load_lock
@@ -27,6 +28,9 @@ class Check:
     name: str
     status: Status
     detail: str
+    # The command that resolves it (`text2audio fix` runs it); None when it needs a person.
+    fix: list[str] | None = None
+    hint: str | None = None  # what to do by hand when there is no command
 
 
 @dataclass
@@ -39,19 +43,83 @@ class DoctorReport:
     def ok(self) -> bool:
         return all(c.status != "fail" for c in self.checks)
 
-    def add(self, name: str, status: Status, detail: str) -> None:
-        self.checks.append(Check(name, status, detail))
+    def add(
+        self,
+        name: str,
+        status: Status,
+        detail: str,
+        fix: list[str] | None = None,
+        hint: str | None = None,
+    ) -> None:
+        self.checks.append(Check(name, status, detail, fix, hint))
 
 
-def _tool(report: DoctorReport, name: str, path: str | None, required: bool) -> None:
+def _self(*args: str) -> list[str]:
+    """This installation's CLI (the running interpreter), not whatever is first on PATH."""
+    return [sys.executable, "-m", "text2audio", *args]
+
+
+TOOLS = {
+    "ffmpeg": "decodes and encodes all audio (MP3 parts, M4B, previews)",
+    "espeak-ng": "reads Latin-script words in Russian text (FR-24); English G2P fallback (Kokoro)",
+}
+
+
+def _tool(
+    report: DoctorReport,
+    name: str,
+    path: str | None,
+    required: bool,
+    which: Callable[[str], str | None],
+) -> None:
+    apt = ["sudo", "apt-get", "install", "-y", name] if which("apt-get") else None
+    manual = (
+        f"install {name} with the system package manager, "
+        "or use the conda environment (conda env create -f environment.yaml)"
+    )
     if path is None:
-        need = "required" if required else "needed by some backends"
-        report.add(name, "fail" if required else "warn", f"not found on PATH ({need})")
+        need = "required" if required else "optional, but some books fail without it"
+        report.add(
+            name,
+            "fail" if required else "warn",
+            f"not found on PATH ({need}): {TOOLS[name]}",
+            apt,
+            None if apt else manual,
+        )
     elif "conda" in path and not path.startswith(sys.prefix):
         # Borrowed from another conda env (it may vanish); our own env's copy is fine.
-        report.add(name, "warn", f"{path} (from another conda env; prefer a system install)")
+        report.add(
+            name,
+            "warn",
+            f"{path} (from another conda env; prefer a system install)",
+            apt,
+            None if apt else manual,
+        )
     else:
         report.add(name, "ok", path)
+
+
+def _cli(report: DoctorReport, path: str | None) -> None:
+    """The `text2audio` on PATH should be this installation: another one (an old venv,
+    `uv tool`, pipx) has its own plugins, e.g. no language packs."""
+    here = Path(sys.executable).parent
+    if path is None:
+        report.add(
+            "cli",
+            "warn",
+            "text2audio is not on PATH",
+            hint=f"run it as `uv run text2audio` in the checkout, or add {here} to PATH",
+        )
+    elif Path(path).resolve().parent != here.resolve() and Path(path).parent != here:
+        report.add(
+            "cli",
+            "warn",
+            f"text2audio on PATH is {path}, another installation than this one ({here}); "
+            "its plugins (language packs, backends) may differ",
+            hint=f"use `uv run text2audio` in the checkout, or put {here} first on PATH",
+        )
+    else:
+        report.add("cli", "ok", path)
 
 
 def _resources(report: DoctorReport, r: res.Resources, p: res.ResourcePlan) -> None:
@@ -100,8 +168,9 @@ def run_doctor(
         else "offline flags not set "
         "(the CLI sets them; set them yourself when using the Python API)",
     )
-    _tool(report, "ffmpeg", which("ffmpeg"), required=True)
-    _tool(report, "espeak-ng", which("espeak-ng"), required=False)
+    _tool(report, "ffmpeg", which("ffmpeg"), required=True, which=which)
+    _tool(report, "espeak-ng", which("espeak-ng"), required=False, which=which)
+    _cli(report, which("text2audio"))
 
     report.resources = resources or res.probe()
     report.plan = res.plan(report.resources)
@@ -128,7 +197,10 @@ def run_doctor(
         assets = [a for a in assets if not a.feature]
         problems = store.verify(assets)
         for problem in problems:
-            report.add("asset", "fail", str(problem))
+            pull = ["models", "pull"]
+            if problem.asset.langs:
+                pull += ["--lang", ",".join(problem.asset.langs)]
+            report.add("asset", "fail", str(problem), _self(*pull))
         for feature in sorted({str(a.feature) for a in optional}):
             missing = store.verify([a for a in optional if a.feature == feature])
             report.add(
@@ -138,6 +210,7 @@ def run_doctor(
                 if missing
                 else "installed",
             )
+        _language_packs(report, langs or sorted({x for a in assets for x in a.langs}), which)
         n_files = sum(len(a.files) for a in assets)
         report.add(
             "models.lock",
@@ -165,10 +238,40 @@ def run_doctor(
                 report.add(f"env {penv.name}", "ok", str(penv.path))
             else:
                 report.add(
-                    f"env {penv.name}", "warn", f"not installed (for {name}); fix: {penv.fix}"
+                    f"env {penv.name}",
+                    "warn",
+                    f"not installed (for {name}); fix: {penv.fix}",
+                    _self("envs", "sync", penv.name),
                 )
     _covers(report, plugins, config or load_config())
     return report
+
+
+def _language_packs(
+    report: DoctorReport, langs: list[str], which: Callable[[str], str | None]
+) -> None:
+    """Every language the models are installed for needs its pack (text rules, routes)."""
+    plugins = Path(__file__).resolve().parents[3] / "plugins"
+    uv = which("uv") or str(Path.home() / ".local" / "bin" / "uv")
+    for lang in langs:
+        if profile(lang) is not None:
+            report.add(f"language {lang}", "ok", "pack installed")
+            continue
+        pack = plugins / f"lang-{lang}"
+        fix = (
+            [uv, "pip", "install", "--python", sys.executable, "-e", str(pack)]
+            if pack.is_dir()
+            else None
+        )
+        report.add(
+            f"language {lang}",
+            "fail",
+            f"no language pack: books in {lang!r} cannot be converted or voiced",
+            fix,
+            None
+            if fix
+            else f"install text2audio-lang-{lang} into {sys.prefix} (or rerun ./install.sh)",
+        )
 
 
 def _covers(report: DoctorReport, plugins: Discovery, config: Config) -> None:

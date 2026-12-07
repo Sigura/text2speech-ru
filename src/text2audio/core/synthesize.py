@@ -1123,6 +1123,21 @@ def assemble(
         total_ms = sum(i.duration_ms for i in items)
         pieces = _pieces(items, min(encoders, total_ms // M4B_PIECE_MS))
 
+    # Steps of the bar: every MP3 part, every M4B piece and the M4B mux, so it does not
+    # reach the end while the M4B is still being written into the book folder.
+    unchanged = len(split.parts) - len(jobs)
+    total = len(split.parts) + (len(pieces) + 1 if m4b_job is not None else 0)
+    done = unchanged
+    step_lock = threading.Lock()
+
+    def step(**fields: Any) -> None:
+        nonlocal done
+        with step_lock:
+            done += 1
+            _detail(progress, "assemble", **fields)
+            if progress:
+                progress("assemble", done, total)
+
     def book_piece(k: int) -> Path:
         start, end = pieces[k]
         wav = parts_dir / f"book-{k:02d}.wav"
@@ -1131,10 +1146,10 @@ def assemble(
         pcm = wav.with_suffix(".pcm")
         normalize(ffmpeg, wav, pcm)
         wav.unlink()
+        step(current=f"M4B: {k + 1} of {len(pieces)} pieces normalized — still writing")
         return pcm
 
     threads = max(1, min(len(jobs) + len(pieces), encoders))
-    unchanged = len(split.parts) - len(jobs)
     _detail(
         progress,
         "assemble",
@@ -1144,7 +1159,7 @@ def assemble(
         m4b_pieces=len(pieces),
     )
     if progress:
-        progress("assemble", unchanged, len(split.parts))
+        progress("assemble", unchanged, total)
     with ThreadPoolExecutor(max_workers=threads) as pool, ThreadPoolExecutor(1) as muxer:
         book = None
         if m4b_job is not None:
@@ -1160,11 +1175,16 @@ def assemble(
                 chapters=book_chapters,
             )
         for encoded, _ in enumerate(pool.map(encode, jobs), 1):
-            _detail(progress, "assemble", encoded=encoded)
-            if progress:
-                progress("assemble", unchanged + encoded, len(split.parts))
+            step(encoded=encoded)
         if book is not None:
+            assert m4b is not None
+            _detail(
+                progress,
+                "assemble",
+                current=f"writing {m4b.name} — do not move or stop until it is done",
+            )
             book.result()
+            step(current="")
     for stale in set(previous) - set(state):
         (folder.path / stale).unlink(missing_ok=True)
         (folder.path / stale).with_suffix(".srt").unlink(missing_ok=True)

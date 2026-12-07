@@ -109,10 +109,25 @@ def test_cpu_plan_is_limited_by_ram() -> None:
     assert len(plan.slots) == 2  # (10 GiB - 2 GiB headroom) // 4 GiB
 
 
-def test_first_gpu_with_picks_first_fit_in_index_order() -> None:
+def test_roomiest_gpu_picks_the_most_free_memory() -> None:
     found = resources(gpus=(gpu(1, 15000), gpu(0, 6000), gpu(3, 21000)))
-    assert res.first_gpu_with(found, 10000).index == 1  # type: ignore[union-attr]
-    assert res.first_gpu_with(found, 30000) is None
+    assert res.roomiest_gpu(found, 10000).index == 3  # type: ignore[union-attr]
+    third = found.gpus[2].uuid
+    assert res.roomiest_gpu(found, 10000, exclude=[third]).index == 1  # type: ignore[union-attr]
+    assert res.roomiest_gpu(found, 30000) is None
+
+
+def test_oom_errors_and_who_holds_the_memory() -> None:
+    assert res.is_oom("torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 26 MiB")
+    assert res.is_oom("CUDA_ERROR_OUT_OF_MEMORY")
+    assert not res.is_oom("CUDA error: device-side assert triggered")
+
+    def smi(args: list[str]) -> str:
+        assert args[0].startswith("--query-compute-apps")
+        return "GPU-a, 3158824, 22382\nGPU-b, 7, 10\nGPU-a, 99, 534\n"
+
+    assert res.gpu_holders("GPU-a", smi) == "pid 3158824 22382 MiB, pid 99 534 MiB"
+    assert res.gpu_holders("GPU-c", smi) == "no process listed"
 
 
 def test_worker_slot_env_pins_gpu_and_threads() -> None:

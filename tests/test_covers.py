@@ -18,7 +18,9 @@ from PIL import Image
 
 from text2audio.core import resources as res
 from text2audio.core.config import load_config
+from text2audio.core.contracts import CoverRequest, ModelAsset
 from text2audio.core.convert import convert
+from text2audio.core.errors import CoverError
 from text2audio.covers import prompt, typographic
 from text2audio.models.store import ModelStore
 
@@ -37,7 +39,8 @@ port = int(args[args.index("--port") + 1])
 data = args[args.index("--data-dir") + 1]
 title = json.load(open(os.path.join(data, "config.json")))["sd_model_checkpoint"]
 log = os.environ["FAKE_SD_LOG"]
-keys = ("CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER", "HF_HUB_OFFLINE", "SD_WEBUI_CACHE_DIR")
+keys = ("CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER", "HF_HUB_OFFLINE", "SD_WEBUI_CACHE_DIR",
+        "HF_HUB_CACHE")
 with open(log, "w") as f:
     json.dump({"argv": args, "cwd": os.getcwd(), "pid": os.getpid(),
                "env": {k: os.environ.get(k) for k in keys}, "title": title}, f)
@@ -66,6 +69,14 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         body.pop("init_images", None)
+        full = os.environ.get("FAKE_SD_OOM_GPU", "").split(",")
+        if os.environ.get("CUDA_VISIBLE_DEVICES") in full:
+            raw = json.dumps({"error": "OutOfMemoryError", "errors": "CUDA out of memory."})
+            self.send_response(500)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw.encode())
+            return
         with open(log + ".txt2img", "a") as f:
             f.write(json.dumps({"path": self.path, **body}) + "\n")
         png = io.BytesIO()
@@ -267,6 +278,26 @@ def webui(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     )
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
     monkeypatch.setenv("FAKE_SD_LOG", str(tmp_path / "webui.json"))
+    tokenizer = b'{"fake": "tokenizer"}'
+    clip = ModelAsset(
+        repo="openai/clip",
+        revision="b" * 40,
+        files=("tokenizer.json",),
+        sha256={"tokenizer.json": hashlib.sha256(tokenizer).hexdigest()},
+        component="cover:sd-webui",
+    )
+    store = ModelStore(tmp_path / "clip-store")
+    store.path(clip, "tokenizer.json").parent.mkdir(parents=True)
+    store.path(clip, "tokenizer.json").write_bytes(tokenizer)
+    monkeypatch.setenv("T2A_MODEL_HOME", str(store.root))
+    lock = tmp_path / "models.lock"
+    lock.write_text(
+        f'[[asset]]\nrepo = "{clip.repo}"\nrevision = "{clip.revision}"\n'
+        f'files = ["tokenizer.json"]\ncomponent = "cover:sd-webui"\n'
+        f'sha256 = {{ "tokenizer.json" = "{clip.sha256["tokenizer.json"]}" }}\n',
+        "utf-8",
+    )
+    monkeypatch.setenv("T2A_MODELS_LOCK", str(lock))
     return root
 
 
@@ -310,7 +341,11 @@ def test_sd_webui_generates_on_its_own_private_instance(tmp_path: Path, webui: P
         "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
         "HF_HUB_OFFLINE": "1",
         "SD_WEBUI_CACHE_DIR": str(private / "cache"),
+        "HF_HUB_CACHE": str(private / "hf-hub"),
     }
+    snapshot = private / "hf-hub" / "models--openai--clip" / "snapshots" / ("b" * 40)
+    assert (snapshot / "tokenizer.json").read_bytes() == b'{"fake": "tokenizer"}'
+    assert (private / "hf-hub" / "models--openai--clip" / "refs" / "main").read_text() == "b" * 40
     assert log["title"] == TITLE
     [call] = [
         json.loads(x) for x in (tmp_path / "webui.json.txt2img").read_text("utf-8").splitlines()
@@ -357,6 +392,37 @@ def test_webui_failure_falls_back_to_typographic(
     assert any("WebUI exited with code 3" in w for w in r.warnings)
 
 
+@pytest.mark.enable_socket
+@pytest.mark.allow_hosts(["127.0.0.1"])
+def test_out_of_memory_draws_the_cover_on_another_gpu(
+    tmp_path: Path, webui: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    roomy = res.Gpu(index=0, uuid="GPU-a", name="Fake", total_mb=24000, free_mb=20000)
+    other = res.Gpu(index=1, uuid="GPU-b", name="Fake", total_mb=24000, free_mb=12000)
+    monkeypatch.setattr(
+        res,
+        "probe",
+        lambda *a, **k: res.Resources(frozenset({0}), None, 8000, 8000, (other, roomy)),
+    )
+    monkeypatch.setattr(res, "gpu_holders", lambda uuid, *a: "pid 42 20000 MiB")
+    monkeypatch.setenv("FAKE_SD_OOM_GPU", "0")  # the roomiest card fills up after the probe
+    config = load_config([], {"cover": _sd(webui)})
+    [r] = convert(
+        [FIXTURES / "kapitanskaya-dochka.txt"],
+        tmp_path / "out",
+        config=config,
+        store=ModelStore(tmp_path / "s"),
+    )
+    cover = _meta(r.folder)["cover"]
+    assert cover["origin"] == "generated" and cover["gpu"] == 1
+    from text2audio_cover_sd_webui.generator import SdWebUI
+
+    monkeypatch.setenv("FAKE_SD_OOM_GPU", "0,1")
+    req = CoverRequest(key="k", prompt="p", negative_prompt="n", seed=1)
+    with pytest.raises(CoverError, match=r"GPU1 out of memory too \(pid 42 20000 MiB\)"):
+        SdWebUI().generate([req], config.cover)
+
+
 def test_unavailable_reasons(tmp_path: Path, webui: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from text2audio_cover_sd_webui.generator import SdWebUI
 
@@ -371,6 +437,9 @@ def test_unavailable_reasons(tmp_path: Path, webui: Path, monkeypatch: pytest.Mo
         res, "probe", lambda *a, **k: res.Resources(frozenset({0}), None, 8000, 8000, ())
     )
     assert "no GPU" in str(why(dir=str(webui), python=sys.executable))
+    (tmp_path / "clip-store" / "assets" / "openai").rename(tmp_path / "elsewhere")
+    reason = str(why(dir=str(webui), python=sys.executable))
+    assert "missing asset tokenizer.json" in reason and "text2audio models pull" in reason
 
 
 def test_title_ink_contrasts_with_the_picture() -> None:

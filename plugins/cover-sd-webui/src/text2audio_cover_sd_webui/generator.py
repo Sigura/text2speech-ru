@@ -36,11 +36,14 @@ from text2audio.core.config import CoverConfig, CoverSdConfig
 from text2audio.core.contracts import CoverImage, CoverRequest
 from text2audio.core.errors import CoverError
 from text2audio.core.offline import OFFLINE_VARS
+from text2audio.models.lock import assets_for
+from text2audio.models.store import ModelStore
 
 VRAM_MB = {"sdxl": 10000, "sd1": 5000}
 SIZE = {"sdxl": 1024, "sd1": 512}  # SD 1.x draws at 512 and upscales ×2 (hires fix)
 REPAINT_SIZE = 1024  # long side of a repainted cover; the init picture fixes the layout
 HOST = "127.0.0.1"
+COMPONENT = "cover:sd-webui"
 
 
 def private_dir() -> Path:
@@ -84,6 +87,23 @@ def family(path: Path) -> str:
     return "sdxl" if any(k.startswith("conditioner.embedders.1") for k in header) else "sd1"
 
 
+def hub_cache(store: ModelStore, root: Path) -> Path:
+    """The pinned CLIP files as a Hugging Face hub cache under `root` (symlinks into the
+    store): the WebUI loads `openai/clip-vit-large-patch14` by name, offline."""
+    for asset in assets_for(COMPONENT):
+        assert asset.repo is not None and asset.revision is not None
+        repo = root / f"models--{asset.repo.replace('/', '--')}"
+        (repo / "refs").mkdir(parents=True, exist_ok=True)
+        (repo / "refs" / "main").write_text(asset.revision, encoding="utf-8")
+        snapshot = repo / "snapshots" / asset.revision
+        for file in asset.files:
+            link = snapshot / file
+            link.parent.mkdir(parents=True, exist_ok=True)
+            link.unlink(missing_ok=True)
+            link.symlink_to(store.path(asset, file))
+    return root
+
+
 def _free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind((HOST, 0))
@@ -115,8 +135,10 @@ class SdWebUI:
             return "no checkpoint: set [cover.sd] checkpoint"
         if not checkpoint_file(sd, title).is_file():
             return f"checkpoint {title!r} not found in {sd.dir / 'models' / 'Stable-diffusion'}"
+        if problems := ModelStore().verify(assets_for(COMPONENT)):
+            return f"{problems[0]}"
         need = VRAM_MB[family(checkpoint_file(sd, title))]
-        if res.first_gpu_with(res.probe(), need) is None:
+        if res.roomiest_gpu(res.probe(), need) is None:
             return f"no GPU with {need} MiB free for the cover generator"
         return None
 
@@ -128,13 +150,38 @@ class SdWebUI:
             raise CoverError("no checkpoint configured")
         path = checkpoint_file(sd, title)
         kind = family(path)
-        gpu = res.first_gpu_with(res.probe(), VRAM_MB[kind])
-        if gpu is None:
-            raise CoverError(f"no GPU with {VRAM_MB[kind]} MiB free")
+        out: list[CoverImage] = []
+        tried: list[str] = []
+        # The GPUs are shared: another job may fill the chosen card after the probe.
+        # Out of memory → the covers left are drawn once more on another card.
+        while True:
+            gpu = res.roomiest_gpu(res.probe(), VRAM_MB[kind], exclude=tried)
+            if gpu is None:
+                raise CoverError(f"no GPU with {VRAM_MB[kind]} MiB free")
+            try:
+                self._draw(sd, title, path, kind, gpu, requests[len(out) :], out)
+                return out
+            except CoverError as exc:
+                if not res.is_oom(str(exc)):
+                    raise
+                held = res.gpu_holders(gpu.uuid)
+                if tried:
+                    raise CoverError(f"GPU{gpu.index} out of memory too ({held})") from exc
+                tried.append(gpu.uuid)
+
+    def _draw(
+        self,
+        sd: CoverSdConfig,
+        title: str,
+        path: Path,
+        kind: str,
+        gpu: res.Gpu,
+        requests: list[CoverRequest],
+        out: list[CoverImage],
+    ) -> None:
         with Session(sd, title, gpu.index) as session:
             info = session.checkpoint(path)
             size = sd.size or SIZE[kind]
-            out = []
             for req in requests:
                 if req.init is not None:
                     png, final = session.img2img(req, REPAINT_SIZE, sd.steps)
@@ -149,7 +196,6 @@ class SdWebUI:
                         info={**info, "steps": sd.steps, "size": final, "gpu": gpu.index},
                     )
                 )
-            return out
 
 
 class Session:
@@ -176,6 +222,9 @@ class Session:
         (data / "config.json").write_text(json.dumps(config, indent=1), encoding="utf-8")
         env = {k: v for k, v in os.environ.items() if k not in ("COMMANDLINE_ARGS", "VIRTUAL_ENV")}
         env.update(dict.fromkeys(OFFLINE_VARS, "1"))
+        hub = str(hub_cache(ModelStore(), data / "hf-hub"))
+        # Older huggingface_hub / transformers in WebUI venvs read the legacy names.
+        env.update(HF_HUB_CACHE=hub, HUGGINGFACE_HUB_CACHE=hub, TRANSFORMERS_CACHE=hub)
         env.update(
             CUDA_DEVICE_ORDER="PCI_BUS_ID",
             CUDA_VISIBLE_DEVICES=str(self.gpu),
@@ -234,9 +283,11 @@ class Session:
         while True:
             assert self.proc is not None
             if self.proc.poll() is not None:
+                log = private_dir() / "webui.log"
+                tail = log.read_text("utf-8", errors="replace")[-4000:] if log.is_file() else ""
+                oom = " (CUDA out of memory)" if res.is_oom(tail) else ""
                 raise CoverError(
-                    f"the WebUI exited with code {self.proc.returncode}; "
-                    f"see {private_dir() / 'webui.log'}"
+                    f"the WebUI exited with code {self.proc.returncode}{oom}; see {log}"
                 )
             try:
                 self._get("/sdapi/v1/sd-models")

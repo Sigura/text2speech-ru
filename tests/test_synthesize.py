@@ -103,7 +103,7 @@ def test_one_file_per_chapter_with_playlist(book: Path, tmp_path: Path) -> None:
 
 
 def test_m4b_next_to_the_mp3s_with_a_chapter_per_file(book: Path, tmp_path: Path) -> None:
-    result = run(book, tmp_path / "store", min_part_minutes=0.2)
+    result = run(book, tmp_path / "store", min_part_minutes=0.2, formats=["mp3", "m4b"])
     assert result.m4b == book / f"{book.name}.m4b"
     assert result.report["m4b"] == result.m4b.name
     info = probe(result.m4b)
@@ -127,10 +127,10 @@ def test_m4b_next_to_the_mp3s_with_a_chapter_per_file(book: Path, tmp_path: Path
 
 
 def test_m4b_kept_on_rerun_and_removed_when_not_wanted(book: Path, tmp_path: Path) -> None:
-    first = run(book, tmp_path / "store")
+    first = run(book, tmp_path / "store", formats=["mp3", "m4b"])
     assert first.m4b is not None
     mtime = first.m4b.stat().st_mtime_ns
-    assert run(book, tmp_path / "store").m4b == first.m4b
+    assert run(book, tmp_path / "store", formats=["mp3", "m4b"]).m4b == first.m4b
     assert first.m4b.stat().st_mtime_ns == mtime  # not re-encoded
     third = run(book, tmp_path / "store", formats=["mp3"])
     assert third.m4b is None and not first.m4b.exists()
@@ -150,7 +150,7 @@ def test_m4b_normalized_in_pieces_streams_one_book(
 
     monkeypatch.setattr(synthesize, "M4B_PIECE_MS", 5000)
     monkeypatch.setattr(synthesize, "normalize", spy)
-    result = run(book, tmp_path / "store", min_part_minutes=0.2)
+    result = run(book, tmp_path / "store", min_part_minutes=0.2, formats=["mp3", "m4b"])
     assert result.m4b is not None
     assert len(normalized) > 2
     assert not any(p.exists() for p in normalized)  # each piece deleted once streamed
@@ -176,20 +176,31 @@ def test_assembly_runs_one_encoder_per_cpu_of_the_budget(
     monkeypatch.setattr(res, "probe", lambda *a, **k: twelve)
     monkeypatch.setattr(synthesize, "M4B_PIECE_MS", 1000)
     details: list[dict[str, Any]] = []
+    bar: list[tuple[int, int, bool]] = []
+    m4b = book / f"{book.name}.m4b"
 
     class Spy:
         def __call__(self, stage: str, done: int, total: int) -> None:
-            pass
+            if stage == "assemble":
+                bar.append((done, total, m4b.is_file()))
 
         def detail(self, stage: str, **fields: Any) -> None:
             if stage == "assemble" and "threads" in fields:
                 details.append(fields)
 
     api.synthesize(
-        book, config=config(min_part_minutes=0.2), store=tmp_path / "store", progress=Spy()
+        book,
+        config=config(min_part_minutes=0.2, formats=["mp3", "m4b"]),
+        store=tmp_path / "store",
+        progress=Spy(),
     )
     [found_detail] = details
     assert found_detail["threads"] == 4 and found_detail["m4b_pieces"] == 4  # 12 CPUs // 3
+    parts = found_detail["parts"]
+    assert {total for _, total, _ in bar} == {parts + 4 + 1}  # MP3s, M4B pieces, M4B mux
+    assert [done for done, _, _ in bar] == list(range(parts + 4 + 2))
+    assert [i for i, (done, total, _) in enumerate(bar) if done == total] == [len(bar) - 1]
+    assert bar[-1][2]  # the bar ends only once the M4B is in place
 
 
 def test_report(book: Path, tmp_path: Path) -> None:
@@ -458,11 +469,33 @@ def test_synthesize_cli_events(book: Path, tmp_path: Path, monkeypatch: pytest.M
     assert done["event"] == "synthesized"
     assert done["files"] and all(Path(f).is_file() for f in done["files"])
     assert done["folder"] == str(book) and done["segments"] > 0 and done["flagged"] == 0
+    assert done["m4b"] is None and not list(book.glob("*.m4b"))  # only with --m4b
 
     bad = CliRunner().invoke(app, ["preview", str(book), "--chapter", "99", "--events"])
     assert bad.exit_code == 2
     error = json.loads(bad.stdout.splitlines()[-1])
     assert error["event"] == "error" and "chapter 99" in error["message"]
+
+
+def test_m4b_only_with_the_flag(
+    book: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from typer.testing import CliRunner
+
+    from text2audio.cli import app
+
+    (book / "_work" / "text2audio.toml").write_text(
+        '[synthesis]\ntier = "fast"\n[lang.ru]\ng2p = "backend"\n'
+        '[lang.ru.backend]\nfast = "sine"\n',
+        "utf-8",
+    )
+    monkeypatch.setenv("T2A_MODEL_HOME", str(tmp_path / "store"))
+    plain = CliRunner().invoke(app, ["synthesize", str(book), "--qa", "off"])
+    assert plain.exit_code == 0, plain.output
+    assert not (book / f"{book.name}.m4b").exists()
+    flagged = CliRunner().invoke(app, ["synthesize", str(book), "--qa", "off", "--m4b"])
+    assert flagged.exit_code == 0, flagged.output
+    assert (book / f"{book.name}.m4b").is_file()
 
 
 def test_segment_hash_covers_voice_role_and_emotion() -> None:

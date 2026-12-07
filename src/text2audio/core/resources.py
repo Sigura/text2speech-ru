@@ -13,7 +13,7 @@ import os
 import re
 import shutil
 import subprocess
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -266,19 +266,36 @@ def probe(
 # --------------------------------------------------------------------------- plan
 
 
-def first_gpu_with(res: Resources, need_mb: int) -> Gpu | None:
-    """First GPU, in nvidia-smi order, with `need_mb` free plus headroom.
+def roomiest_gpu(res: Resources, need_mb: int, exclude: Collection[str] = ()) -> Gpu | None:
+    """The GPU with the most free memory, if it has `need_mb` plus headroom.
 
-    For one-off GPU services (e.g. the cover generator) that need one card, not slots.
+    For one-off GPU services (the cover generator) and for moving a worker after an
+    out-of-memory error (`exclude`: UUIDs to avoid). The cards are shared with other jobs
+    whose memory grows after a probe, so the roomiest card is the safest bet.
     """
-    return next(
-        (
-            g
-            for g in sorted(res.gpus, key=lambda g: g.index)
-            if g.free_mb - GPU_HEADROOM_MB >= need_mb
-        ),
-        None,
+    fits = [g for g in res.gpus if g.uuid not in exclude and g.free_mb - GPU_HEADROOM_MB >= need_mb]
+    return max(fits, key=lambda g: (g.free_mb, -g.index), default=None)
+
+
+_OOM = re.compile(r"out of memory|OutOfMemoryError|CUDA_ERROR_OUT_OF_MEMORY", re.IGNORECASE)
+
+
+def is_oom(message: str) -> bool:
+    """Whether an error from a GPU process is a CUDA out-of-memory error."""
+    return bool(_OOM.search(message))
+
+
+def gpu_holders(uuid: str, nvidia_smi: NvidiaSmi = _run_nvidia_smi) -> str:
+    """Who holds a GPU's memory, e.g. "pid 3158824 22382 MiB", for error messages."""
+    out = nvidia_smi(
+        ["--query-compute-apps=gpu_uuid,pid,used_memory", "--format=csv,noheader,nounits"]
     )
+    rows = [[c.strip() for c in line.split(",")] for line in (out or "").splitlines()]
+    held = sorted(
+        ((int(r[2]), r[1]) for r in rows if len(r) == 3 and r[0] == uuid and r[2].isdigit()),
+        reverse=True,
+    )
+    return ", ".join(f"pid {pid} {mb} MiB" for mb, pid in held) or "no process listed"
 
 
 def _cpu_blocks(res: Resources, threads: int, n: int) -> list[frozenset[int] | None]:

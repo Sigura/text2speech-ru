@@ -91,6 +91,7 @@ done
 if [ ${#missing[@]} -gt 0 ]; then
     echo "missing: ${missing[*]} — install with: sudo apt install ${missing[*]}" >&2
     echo "(or use the conda environment: conda env create -f environment.yaml)" >&2
+    echo "(or, after this script: $UV run text2audio fix)" >&2
 fi
 
 if [ -n "$BUNDLE" ]; then

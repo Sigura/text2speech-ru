@@ -19,6 +19,7 @@ expression); M5 (hardening, air-gapped bundle) is in progress — see [TODO.md](
 ./install.sh --lang ru --tier fast        # CPU voices only (smaller)
 text2audio models pull --feature translate   # optional: book translation models (~51 GB)
 text2audio doctor                         # everything ready? exit 0 = offline-ready
+text2audio fix                            # run the fixes doctor names (apt, packs, envs, models)
 ```
 
 **A machine without internet:** make a bundle where text2audio is installed, carry it

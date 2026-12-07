@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import shlex
+import sys
 import time
 from dataclasses import asdict
 from enum import IntEnum
@@ -69,6 +71,12 @@ def _root() -> None:
     enforce_offline(default_store())
 
 
+def _shown(cmd: list[str]) -> str:
+    if cmd[:3] == [sys.executable, "-m", "text2audio"]:
+        cmd = ["text2audio", *cmd[3:]]
+    return shlex.join(cmd)
+
+
 def _tier(value: str | None) -> Any:
     if value not in (None, "fast", "expressive"):
         raise typer.BadParameter("tier must be 'fast' or 'expressive'")
@@ -121,10 +129,58 @@ def doctor(
         typer.echo(json.dumps(_sets([asdict(c) for c in report.checks]), indent=2))
     else:
         marks = {"ok": "OK  ", "warn": "WARN", "fail": "FAIL"}
-        for c in report.checks:
+        for i, c in enumerate(report.checks):
             typer.echo(f"[{marks[c.status]}] {c.name}: {c.detail}")
+            following = report.checks[i + 1] if i + 1 < len(report.checks) else None
+            if c.status != "ok" and c.fix and (following is None or following.fix != c.fix):
+                typer.echo(f"       fix: {_shown(c.fix)}")
+            elif c.status != "ok" and c.hint:
+                typer.echo(f"       how: {c.hint}")
         typer.echo("offline-ready" if report.ok else "NOT ready — fix the FAIL lines above")
+        if any(c.fix and c.status != "ok" for c in report.checks):
+            typer.echo("`text2audio fix` runs the commands that resolve the fixable ones")
     raise typer.Exit(ExitCode.OK if report.ok else ExitCode.MISSING_ASSET)
+
+
+@app.command()
+def fix(
+    lock: LockOpt = None,
+    lang: LangOpt = None,
+    tier: TierOpt = None,
+    yes: Annotated[
+        bool, typer.Option("--yes", "-y", help="Do not ask before each command.")
+    ] = False,
+) -> None:
+    """Run the commands that resolve what `doctor` reports: missing system tools (apt),
+    language packs, worker environments, model files (uses the network)."""
+    import subprocess
+
+    from text2audio import api
+
+    report = api.doctor(lock=lock, lang=lang, tier=_tier(tier))
+    todo: list[list[str]] = []
+    for c in report.checks:
+        if c.status != "ok" and c.fix and c.fix not in todo:
+            todo.append(c.fix)
+        elif c.status == "fail" and not c.fix:
+            typer.echo(f"[manual] {c.name}: {c.detail}" + (f" — {c.hint}" if c.hint else ""))
+    failed = 0
+    for cmd in todo:
+        shown = _shown(cmd)
+        if not yes and not typer.confirm(f"run: {shown}", default=True):
+            continue
+        typer.echo(f"== {shown}")
+        if subprocess.run(cmd, check=False).returncode != 0:
+            failed += 1
+            typer.echo(f"failed: {shown}", err=True)
+    if not todo:
+        typer.echo("nothing to fix automatically")
+    # A fresh process: packages installed above are invisible to this one's entry points.
+    again = [sys.executable, "-m", "text2audio", "doctor"]
+    again += [*(["--lock", str(lock)] if lock else []), *(["--lang", lang] if lang else [])]
+    again += ["--tier", tier] if tier else []
+    code = subprocess.run(again, check=False).returncode
+    raise typer.Exit(code or (ExitCode.MISSING_ASSET if failed else ExitCode.OK))
 
 
 @app.command()
@@ -511,6 +567,7 @@ def _synthesize_one(
     qa: str | None = None,
     qa_max: int | None = None,
     deepseek_key: str | None = None,
+    m4b: bool = False,
 ) -> int:
     """Synthesize one book folder; returns its exit code."""
     from text2audio import api
@@ -529,6 +586,8 @@ def _synthesize_one(
     except ValueError as exc:  # pydantic's ValidationError is a ValueError
         ui.fail("✗ bad configuration:", str(exc))
         return ExitCode.USAGE
+    if m4b and "m4b" not in config.output.formats:
+        config.output.formats.append("m4b")
     try:
         result = api.synthesize(
             folder,
@@ -603,6 +662,9 @@ QaMaxFlag = Annotated[
     int | None,
     typer.Option("--qa-max", help="Segments the QA gate checks per run (default 100, 0 = all)."),
 ]
+M4bFlag = Annotated[
+    bool, typer.Option("--m4b", help="Also write the whole book as one M4B with chapters.")
+]
 
 
 @app.command()
@@ -614,6 +676,7 @@ def synthesize(
     qa: QaFlag = None,
     qa_max: QaMaxFlag = None,
     deepseek_key: DeepSeekKeyFlag = None,
+    m4b: M4bFlag = False,
     events: EventsOpt = False,
 ) -> None:
     """Render book folders to audio; only changed segments are synthesized again."""
@@ -621,7 +684,9 @@ def synthesize(
     with StageProgress(events=events) as ui:
         for n, folder in enumerate(folders, 1):
             ui.book(folder.name, folder, n, len(folders))
-            codes.append(_synthesize_one(folder, tier, workers, lang, ui, qa, qa_max, deepseek_key))
+            codes.append(
+                _synthesize_one(folder, tier, workers, lang, ui, qa, qa_max, deepseek_key, m4b)
+            )
     raise typer.Exit(max(codes, default=ExitCode.OK))
 
 
@@ -641,6 +706,7 @@ def run(
     qa: QaFlag = None,
     qa_max: QaMaxFlag = None,
     deepseek_key: DeepSeekKeyFlag = None,
+    m4b: M4bFlag = False,
     events: EventsOpt = False,
 ) -> None:
     """Convert and synthesize in one step, one folder per book."""
@@ -677,7 +743,7 @@ def run(
             for w in r.warnings:
                 ui.warn(w)
             codes.append(
-                _synthesize_one(r.folder, tier, workers, lang, ui, qa, qa_max, deepseek_key)
+                _synthesize_one(r.folder, tier, workers, lang, ui, qa, qa_max, deepseek_key, m4b)
             )
     if len(results) > 1 and not events:
         ok = sum(c in (ExitCode.OK, ExitCode.QA_WARNINGS) for c in codes)
