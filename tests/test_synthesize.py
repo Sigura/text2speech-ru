@@ -176,10 +176,13 @@ def test_assembly_runs_one_encoder_per_cpu_of_the_budget(
     monkeypatch.setattr(res, "probe", lambda *a, **k: twelve)
     monkeypatch.setattr(synthesize, "M4B_PIECE_MS", 1000)
     details: list[dict[str, Any]] = []
+    bar: list[tuple[int, int, bool]] = []
+    m4b = book / f"{book.name}.m4b"
 
     class Spy:
         def __call__(self, stage: str, done: int, total: int) -> None:
-            pass
+            if stage == "assemble":
+                bar.append((done, total, m4b.is_file()))
 
         def detail(self, stage: str, **fields: Any) -> None:
             if stage == "assemble" and "threads" in fields:
@@ -190,6 +193,11 @@ def test_assembly_runs_one_encoder_per_cpu_of_the_budget(
     )
     [found_detail] = details
     assert found_detail["threads"] == 4 and found_detail["m4b_pieces"] == 4  # 12 CPUs // 3
+    parts = found_detail["parts"]
+    assert {total for _, total, _ in bar} == {parts + 4 + 1}  # MP3s, M4B pieces, M4B mux
+    assert [done for done, _, _ in bar] == list(range(parts + 4 + 2))
+    assert [i for i, (done, total, _) in enumerate(bar) if done == total] == [len(bar) - 1]
+    assert bar[-1][2]  # the bar ends only once the M4B is in place
 
 
 def test_report(book: Path, tmp_path: Path) -> None:

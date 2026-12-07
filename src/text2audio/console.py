@@ -247,8 +247,12 @@ class StageProgress:
             return " · ".join(parts)
         if stage == "assemble":
             encoded = f.get("encoded", 0)
-            files = plural(done, "file")
-            if encoded == done:
-                return files
-            return f"{files} · unchanged" if not encoded else f"{files} · {encoded} re-encoded"
+            parts = f.get("parts", done)
+            files = plural(parts, "file")
+            m4b = " + M4B" if f.get("m4b_pieces") else ""
+            if encoded == parts:
+                return files + m4b
+            if not encoded:
+                return f"{files} · unchanged{m4b}"
+            return f"{files} · {encoded} re-encoded{m4b}"
         return str(done)

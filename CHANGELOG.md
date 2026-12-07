@@ -31,6 +31,9 @@ All notable changes to this project are documented here. The format follows
 - Generated covers: the SD WebUI could not load the `openai/clip-vit-large-patch14`
   tokenizer offline; it is now pinned in `models.lock` and served from the model store
   (SPEC 5.4).
+- The Encode bar reached 100 % while the M4B was still being normalized and written, so
+  the book looked finished; it now counts the M4B pieces and the mux, and says
+  "writing <book>.m4b — do not move or stop until it is done" (SPEC 5.4).
 
 ## [1.0.0] - 2026-11-07
 

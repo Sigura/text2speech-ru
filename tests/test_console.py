@@ -50,6 +50,17 @@ def test_stage_lines_without_a_terminal() -> None:
     assert "━" not in text  # no bars in logs
 
 
+def test_encode_summary_counts_files_not_m4b_steps() -> None:
+    progress, out = ui()
+    with progress:
+        progress.detail("assemble", parts=2, m4b_pieces=3)
+        progress("assemble", 0, 6)
+        for n in range(1, 7):
+            progress.detail("assemble", encoded=min(n, 2))
+            progress("assemble", n, 6)
+    assert "✓ Encode      2 files + M4B" in out.getvalue()
+
+
 def test_cached_stage_and_failures_are_reported() -> None:
     progress, out = ui()
     progress.detail("stress", texts=7, cached=7, component="ruaccent")
