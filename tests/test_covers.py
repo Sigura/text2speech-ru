@@ -18,8 +18,9 @@ from PIL import Image
 
 from text2audio.core import resources as res
 from text2audio.core.config import load_config
-from text2audio.core.contracts import ModelAsset
+from text2audio.core.contracts import CoverRequest, ModelAsset
 from text2audio.core.convert import convert
+from text2audio.core.errors import CoverError
 from text2audio.covers import prompt, typographic
 from text2audio.models.store import ModelStore
 
@@ -68,6 +69,14 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         body.pop("init_images", None)
+        full = os.environ.get("FAKE_SD_OOM_GPU", "").split(",")
+        if os.environ.get("CUDA_VISIBLE_DEVICES") in full:
+            raw = json.dumps({"error": "OutOfMemoryError", "errors": "CUDA out of memory."})
+            self.send_response(500)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw.encode())
+            return
         with open(log + ".txt2img", "a") as f:
             f.write(json.dumps({"path": self.path, **body}) + "\n")
         png = io.BytesIO()
@@ -381,6 +390,37 @@ def test_webui_failure_falls_back_to_typographic(
     )
     assert _meta(r.folder)["cover"]["origin"] == "typographic"
     assert any("WebUI exited with code 3" in w for w in r.warnings)
+
+
+@pytest.mark.enable_socket
+@pytest.mark.allow_hosts(["127.0.0.1"])
+def test_out_of_memory_draws_the_cover_on_another_gpu(
+    tmp_path: Path, webui: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    roomy = res.Gpu(index=0, uuid="GPU-a", name="Fake", total_mb=24000, free_mb=20000)
+    other = res.Gpu(index=1, uuid="GPU-b", name="Fake", total_mb=24000, free_mb=12000)
+    monkeypatch.setattr(
+        res,
+        "probe",
+        lambda *a, **k: res.Resources(frozenset({0}), None, 8000, 8000, (other, roomy)),
+    )
+    monkeypatch.setattr(res, "gpu_holders", lambda uuid, *a: "pid 42 20000 MiB")
+    monkeypatch.setenv("FAKE_SD_OOM_GPU", "0")  # the roomiest card fills up after the probe
+    config = load_config([], {"cover": _sd(webui)})
+    [r] = convert(
+        [FIXTURES / "kapitanskaya-dochka.txt"],
+        tmp_path / "out",
+        config=config,
+        store=ModelStore(tmp_path / "s"),
+    )
+    cover = _meta(r.folder)["cover"]
+    assert cover["origin"] == "generated" and cover["gpu"] == 1
+    from text2audio_cover_sd_webui.generator import SdWebUI
+
+    monkeypatch.setenv("FAKE_SD_OOM_GPU", "0,1")
+    req = CoverRequest(key="k", prompt="p", negative_prompt="n", seed=1)
+    with pytest.raises(CoverError, match=r"GPU1 out of memory too \(pid 42 20000 MiB\)"):
+        SdWebUI().generate([req], config.cover)
 
 
 def test_unavailable_reasons(tmp_path: Path, webui: Path, monkeypatch: pytest.MonkeyPatch) -> None:

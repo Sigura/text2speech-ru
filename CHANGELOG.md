@@ -34,6 +34,10 @@ All notable changes to this project are documented here. The format follows
 - The Encode bar reached 100 % while the M4B was still being normalized and written, so
   the book looked finished; it now counts the M4B pieces and the mux, and says
   "writing <book>.m4b — do not move or stop until it is done" (SPEC 5.4).
+- CUDA out of memory on a shared GPU (another job's memory grew after the probe): the
+  cover generator now takes the GPU with the most free memory and retries once on
+  another card; plugin workers move once to the roomiest other GPU; the error names
+  the processes holding the card (SPEC 5.5).
 
 ## [1.0.0] - 2026-11-07
 

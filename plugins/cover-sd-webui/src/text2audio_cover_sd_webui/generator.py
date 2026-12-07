@@ -138,7 +138,7 @@ class SdWebUI:
         if problems := ModelStore().verify(assets_for(COMPONENT)):
             return f"{problems[0]}"
         need = VRAM_MB[family(checkpoint_file(sd, title))]
-        if res.first_gpu_with(res.probe(), need) is None:
+        if res.roomiest_gpu(res.probe(), need) is None:
             return f"no GPU with {need} MiB free for the cover generator"
         return None
 
@@ -150,13 +150,38 @@ class SdWebUI:
             raise CoverError("no checkpoint configured")
         path = checkpoint_file(sd, title)
         kind = family(path)
-        gpu = res.first_gpu_with(res.probe(), VRAM_MB[kind])
-        if gpu is None:
-            raise CoverError(f"no GPU with {VRAM_MB[kind]} MiB free")
+        out: list[CoverImage] = []
+        tried: list[str] = []
+        # The GPUs are shared: another job may fill the chosen card after the probe.
+        # Out of memory → the covers left are drawn once more on another card.
+        while True:
+            gpu = res.roomiest_gpu(res.probe(), VRAM_MB[kind], exclude=tried)
+            if gpu is None:
+                raise CoverError(f"no GPU with {VRAM_MB[kind]} MiB free")
+            try:
+                self._draw(sd, title, path, kind, gpu, requests[len(out) :], out)
+                return out
+            except CoverError as exc:
+                if not res.is_oom(str(exc)):
+                    raise
+                held = res.gpu_holders(gpu.uuid)
+                if tried:
+                    raise CoverError(f"GPU{gpu.index} out of memory too ({held})") from exc
+                tried.append(gpu.uuid)
+
+    def _draw(
+        self,
+        sd: CoverSdConfig,
+        title: str,
+        path: Path,
+        kind: str,
+        gpu: res.Gpu,
+        requests: list[CoverRequest],
+        out: list[CoverImage],
+    ) -> None:
         with Session(sd, title, gpu.index) as session:
             info = session.checkpoint(path)
             size = sd.size or SIZE[kind]
-            out = []
             for req in requests:
                 if req.init is not None:
                     png, final = session.img2img(req, REPAINT_SIZE, sd.steps)
@@ -171,7 +196,6 @@ class SdWebUI:
                         info={**info, "steps": sd.steps, "size": final, "gpu": gpu.index},
                     )
                 )
-            return out
 
 
 class Session:
@@ -259,9 +283,11 @@ class Session:
         while True:
             assert self.proc is not None
             if self.proc.poll() is not None:
+                log = private_dir() / "webui.log"
+                tail = log.read_text("utf-8", errors="replace")[-4000:] if log.is_file() else ""
+                oom = " (CUDA out of memory)" if res.is_oom(tail) else ""
                 raise CoverError(
-                    f"the WebUI exited with code {self.proc.returncode}; "
-                    f"see {private_dir() / 'webui.log'}"
+                    f"the WebUI exited with code {self.proc.returncode}{oom}; see {log}"
                 )
             try:
                 self._get("/sdapi/v1/sd-models")

@@ -18,6 +18,8 @@ Test hooks (environment):
 - `T2A_SINE_FINAL=1`: retries reply `final`, like a deterministic backend.
 - `T2A_SINE_POLISH_FAULT=<mode>[:<n>]`: like `T2A_SINE_FAULT`, for `polish`.
 - `T2A_LOAD_LOG=<path>`: append `sine <pid>` per `load` (worker pool reuse tests).
+- `T2A_SINE_OOM_GPUS=<uuid>,<uuid>`: `load` fails with a CUDA out-of-memory error on
+  those GPUs (`CUDA_VISIBLE_DEVICES`), to exercise moving a worker to another card.
 """
 
 from __future__ import annotations
@@ -114,6 +116,9 @@ def handle(msg: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
         return {"ok": False, "error": f"protocol mismatch: worker speaks {PROTOCOL}"}
     op = msg.get("op")
     if op == "load":
+        full = os.environ.get("T2A_SINE_OOM_GPUS", "").split(",")
+        if os.environ.get("CUDA_VISIBLE_DEVICES") in [g for g in full if g]:
+            return {"ok": False, "error": "torch.OutOfMemoryError: CUDA out of memory."}
         state["loaded"] = True
         log_load("sine")
         return {"ok": True, "sample_rate": state["sample_rate"]}

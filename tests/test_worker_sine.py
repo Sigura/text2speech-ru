@@ -86,3 +86,45 @@ def test_missing_worker_environment_is_explained(tmp_path: Path) -> None:
     proc = WorkerProcess([str(tmp_path / "no-venv/bin/python"), "-m", "x"])
     with pytest.raises(WorkerEnvMissing, match="backend environment"):
         proc.start()
+
+
+def _two_gpus(monkeypatch: pytest.MonkeyPatch) -> tuple[str, str]:
+    from conftest import gpu, resources
+
+    from text2audio.core import resources as res
+
+    full, roomy = gpu(0, 500), gpu(2, 20000)
+    monkeypatch.setattr(res, "probe", lambda *a, **k: resources(gpus=(full, roomy)))
+    monkeypatch.setattr(res, "gpu_holders", lambda uuid, *a: "pid 3158824 22382 MiB")
+    return full.uuid, roomy.uuid
+
+
+def test_out_of_memory_moves_the_worker_to_the_roomiest_gpu(
+    tmp_path: Path, ru_segment: Segment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from text2audio.core.resources import WorkerSlot
+
+    full, roomy = _two_gpus(monkeypatch)
+    monkeypatch.setenv("T2A_SINE_OOM_GPUS", full)
+    slot = WorkerSlot("cuda:0", 1, gpu_uuid=full)
+    with WorkerBackend(SineBackend(), tmp_path, slot) as backend:
+        backend.load()
+        assert backend.moved and backend.slot.gpu_uuid == roomy
+        assert backend.slot.device == "cuda:2"
+        backend.synthesize(ru_segment, tmp_path / "x.wav")
+
+
+def test_out_of_memory_everywhere_names_who_holds_the_gpu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from text2audio.core.resources import WorkerSlot
+    from text2audio.workers.process import WorkerError
+
+    full, roomy = _two_gpus(monkeypatch)
+    monkeypatch.setenv("T2A_SINE_OOM_GPUS", f"{full},{roomy}")
+    slot = WorkerSlot("cuda:0", 1, gpu_uuid=full)
+    with (
+        WorkerBackend(SineBackend(), tmp_path, slot) as backend,
+        pytest.raises(WorkerError, match="cuda:2 out of memory, held by pid 3158824"),
+    ):
+        backend.load()
