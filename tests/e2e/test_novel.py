@@ -164,8 +164,7 @@ def _run(
         info = _probe(part)
         assert {"album", "title", "track"} <= set(info["format"]["tags"])
         assert any(s["disposition"].get("attached_pic") == 1 for s in info["streams"])
-    [m4b] = book.glob("*.m4b")  # the default formats: mp3 + m4b, a chapter per file
-    assert len(_probe(m4b)["chapters"]) == len(parts)
+    assert not list(book.glob("*.m4b"))  # M4B only with --m4b
     assert report["segments"]["total"] <= SEGMENTS
     assert report["segments"]["failed"] == 0
     qa = report["qa"]

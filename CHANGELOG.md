@@ -23,6 +23,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- The whole-book M4B is no longer written by default: pass `--m4b` to `run` or
+  `synthesize` (or put `m4b` in `[output] formats`) (SPEC 5.6).
 - NLLB-200 3.3B runs on a GPU only: on CPU a book takes hours, and ru→en has Opus-MT
   for that (SPEC 5.3).
 

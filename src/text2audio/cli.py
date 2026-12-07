@@ -567,6 +567,7 @@ def _synthesize_one(
     qa: str | None = None,
     qa_max: int | None = None,
     deepseek_key: str | None = None,
+    m4b: bool = False,
 ) -> int:
     """Synthesize one book folder; returns its exit code."""
     from text2audio import api
@@ -585,6 +586,8 @@ def _synthesize_one(
     except ValueError as exc:  # pydantic's ValidationError is a ValueError
         ui.fail("✗ bad configuration:", str(exc))
         return ExitCode.USAGE
+    if m4b and "m4b" not in config.output.formats:
+        config.output.formats.append("m4b")
     try:
         result = api.synthesize(
             folder,
@@ -659,6 +662,9 @@ QaMaxFlag = Annotated[
     int | None,
     typer.Option("--qa-max", help="Segments the QA gate checks per run (default 100, 0 = all)."),
 ]
+M4bFlag = Annotated[
+    bool, typer.Option("--m4b", help="Also write the whole book as one M4B with chapters.")
+]
 
 
 @app.command()
@@ -670,6 +676,7 @@ def synthesize(
     qa: QaFlag = None,
     qa_max: QaMaxFlag = None,
     deepseek_key: DeepSeekKeyFlag = None,
+    m4b: M4bFlag = False,
     events: EventsOpt = False,
 ) -> None:
     """Render book folders to audio; only changed segments are synthesized again."""
@@ -677,7 +684,9 @@ def synthesize(
     with StageProgress(events=events) as ui:
         for n, folder in enumerate(folders, 1):
             ui.book(folder.name, folder, n, len(folders))
-            codes.append(_synthesize_one(folder, tier, workers, lang, ui, qa, qa_max, deepseek_key))
+            codes.append(
+                _synthesize_one(folder, tier, workers, lang, ui, qa, qa_max, deepseek_key, m4b)
+            )
     raise typer.Exit(max(codes, default=ExitCode.OK))
 
 
@@ -697,6 +706,7 @@ def run(
     qa: QaFlag = None,
     qa_max: QaMaxFlag = None,
     deepseek_key: DeepSeekKeyFlag = None,
+    m4b: M4bFlag = False,
     events: EventsOpt = False,
 ) -> None:
     """Convert and synthesize in one step, one folder per book."""
@@ -733,7 +743,7 @@ def run(
             for w in r.warnings:
                 ui.warn(w)
             codes.append(
-                _synthesize_one(r.folder, tier, workers, lang, ui, qa, qa_max, deepseek_key)
+                _synthesize_one(r.folder, tier, workers, lang, ui, qa, qa_max, deepseek_key, m4b)
             )
     if len(results) > 1 and not events:
         ok = sum(c in (ExitCode.OK, ExitCode.QA_WARNINGS) for c in codes)
